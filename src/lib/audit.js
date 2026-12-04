@@ -14,3 +14,16 @@ export async function logUserActiveChange(actorId, userIds, isActive) {
   const { error } = await supabase.from('audit_log').insert(rows)
   if (error) console.error('Error al registrar en audit_log:', error)
 }
+
+// Registra en audit_log la asignación, cambio o retirada del bono mensual de un usuario.
+// bonoId = null significa que se ha quitado el bono de ese mes.
+export async function logBonoChange(actorId, userId, { month, bonoId, previousBonoId = null }) {
+  const { error } = await supabase.from('audit_log').insert({
+    actor_id: actorId,
+    action: bonoId ? 'bono_assigned' : 'bono_removed',
+    target_type: 'user',
+    target_id: userId,
+    payload: { month, bono_id: bonoId, previous_bono_id: previousBonoId },
+  })
+  if (error) console.error('Error al registrar en audit_log:', error)
+}

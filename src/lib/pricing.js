@@ -1,18 +1,8 @@
-// Precio mensual de cada bono en euros, según su número de clases.
-// null = bono ilimitado. Si se añade un bono nuevo hay que darle precio aquí.
-export const BONO_PRICES = new Map([
-  [5, 35],
-  [10, 40],
-  [15, 45],
-  [null, 50],
-])
-
-// Devuelve el precio de un bono o null si no tiene precio definido
-export function bonoPrice(maxClasses) {
-  const key = maxClasses ?? null
-  return BONO_PRICES.has(key) ? BONO_PRICES.get(key) : null
-}
+// Los precios de los bonos viven en la base de datos:
+// · bonos.price       → precio actual de cada tipo de bono
+// · user_bonos.price  → precio congelado del bono de un socio en un mes
+//   (lo rellena un trigger al asignar/cambiar el bono; NULL si se quitó)
 
 export function formatEuros(amount) {
-  return new Intl.NumberFormat('es-ES', { style: 'currency', currency: 'EUR', maximumFractionDigits: 0 }).format(amount)
+  return new Intl.NumberFormat('es-ES', { style: 'currency', currency: 'EUR', maximumFractionDigits: 2, minimumFractionDigits: 0 }).format(amount)
 }

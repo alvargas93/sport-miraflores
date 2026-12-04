@@ -4,16 +4,23 @@ import { Navigate, useNavigate } from 'react-router-dom'
 import { supabase } from '../../lib/supabase'
 import { useAuth } from '../../hooks/useAuth'
 import { currentMonthStart, formatDate } from '../../lib/utils'
-import { bonoPrice, formatEuros, BONO_PRICES } from '../../lib/pricing'
+import { formatEuros } from '../../lib/pricing'
 
 const HISTORY_MONTHS = 12
-const MIN_PRICE = Math.min(...BONO_PRICES.values())
 
 // 'YYYY-MM-01' + n meses → 'YYYY-MM-01'
 function addMonths(monthStr, n) {
   const [y, m] = monthStr.split('-').map(Number)
   const d = new Date(Date.UTC(y, m - 1 + n, 1))
   return d.toISOString().slice(0, 10)
+}
+
+// timestamptz → 'YYYY-MM-01' del mes en hora de Madrid
+function madridMonthStart(ts) {
+  const parts = new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Madrid', year: 'numeric', month: '2-digit' })
+    .formatToParts(new Date(ts))
+  const get = (type) => parts.find((p) => p.type === type).value
+  return `${get('year')}-${get('month')}-01`
 }
 
 function monthLabel(monthStr, opts = { month: 'long', year: 'numeric' }) {
@@ -132,17 +139,19 @@ export default function AdminBilling() {
   const { data, isLoading, isError } = useQuery({
     queryKey: ['admin-billing', fromMonth, selectedMonth],
     queryFn: async () => {
-      const [usersRes, bonosRes] = await Promise.all([
-        supabase.from('users').select('id, full_name, role, is_active').order('full_name'),
+      const [usersRes, bonosRes, catalogRes] = await Promise.all([
+        supabase.from('users').select('id, full_name, role, is_active, deactivated_at').order('full_name'),
         supabase
           .from('user_bonos')
-          .select('user_id, month, classes_used, bonos(name, max_classes)')
+          .select('user_id, month, classes_used, bono_id, price, bonos(name, max_classes)')
           .gte('month', fromMonth)
           .lte('month', selectedMonth),
+        supabase.from('bonos').select('id, name, max_classes, price, is_active'),
       ])
       if (usersRes.error) throw usersRes.error
       if (bonosRes.error) throw bonosRes.error
-      return { users: usersRes.data ?? [], userBonos: bonosRes.data ?? [] }
+      if (catalogRes.error) throw catalogRes.error
+      return { users: usersRes.data ?? [], userBonos: bonosRes.data ?? [], catalog: catalogRes.data ?? [] }
     },
     enabled: isGeneralAdmin,
     staleTime: 1000 * 60,
@@ -150,10 +159,33 @@ export default function AdminBilling() {
 
   if (profile && !isGeneralAdmin) return <Navigate to="/admin" replace />
 
-  // Solo cuentan los bonos de socios (rol 'user'); los de admins no se facturan
+  // Solo cuentan los bonos de socios (rol 'user'); los de admins no se facturan.
+  // Un bono quitado (bono_id NULL) no cuenta. Cada bono suma el precio guardado
+  // al asignarlo (user_bonos.price), no el precio actual del catálogo.
   const members = (data?.users ?? []).filter((u) => u.role === 'user')
+  // Socio inactivo: sus bonos no cuentan desde el mes en que se dio de baja (incluido)
+  const inactiveFrom = new Map(
+    members
+      .filter((u) => !u.is_active)
+      .map((u) => [u.id, u.deactivated_at ? madridMonthStart(u.deactivated_at) : null])
+  )
   const memberIds = new Set(members.map((u) => u.id))
-  const memberBonos = (data?.userBonos ?? []).filter((ub) => memberIds.has(ub.user_id) && ub.bonos)
+  const isBillable = (ub) => {
+    if (!memberIds.has(ub.user_id) || !ub.bono_id || !ub.bonos) return false
+    if (!inactiveFrom.has(ub.user_id)) return true
+    const from = inactiveFrom.get(ub.user_id)
+    // Sin fecha de baja conocida: no se excluye ningún mes pasado, solo el actual en adelante
+    return ub.month < (from ?? thisMonth)
+  }
+  const memberBonos = (data?.userBonos ?? []).filter(isBillable)
+  const excludedInactive = (data?.userBonos ?? []).filter(
+    (ub) => ub.month === selectedMonth && memberIds.has(ub.user_id) && ub.bono_id && ub.bonos && !isBillable(ub)
+  )
+  const catalog = (data?.catalog ?? [])
+    .slice()
+    .sort((a, b) => (a.max_classes ?? Infinity) - (b.max_classes ?? Infinity))
+  const catalogPrices = catalog.filter((b) => b.is_active && b.price != null).map((b) => Number(b.price))
+  const minPrice = catalogPrices.length > 0 ? Math.min(...catalogPrices) : null
 
   const months = Array.from({ length: HISTORY_MONTHS }, (_, i) => {
     const month = addMonths(fromMonth, i)
@@ -161,7 +193,7 @@ export default function AdminBilling() {
     return {
       month,
       count: rows.length,
-      revenue: rows.reduce((sum, ub) => sum + (bonoPrice(ub.bonos.max_classes) ?? 0), 0),
+      revenue: rows.reduce((sum, ub) => sum + Number(ub.price ?? 0), 0),
     }
   })
 
@@ -170,19 +202,21 @@ export default function AdminBilling() {
   const avgPerMember = current.count > 0 ? current.revenue / current.count : 0
 
   const selectedRows = memberBonos.filter((ub) => ub.month === selectedMonth)
-  const unpriced = selectedRows.filter((ub) => bonoPrice(ub.bonos.max_classes) == null)
+  const unpriced = selectedRows.filter((ub) => ub.price == null)
 
-  // Desglose por tipo de bono
-  const breakdown = [...BONO_PRICES.keys()].map((maxClasses) => {
-    const rows = selectedRows.filter((ub) => (ub.bonos.max_classes ?? null) === maxClasses)
-    return {
-      key: String(maxClasses),
-      name: rows[0]?.bonos.name ?? (maxClasses == null ? 'Ilimitado' : `Bono ${maxClasses}`),
-      price: bonoPrice(maxClasses),
-      count: rows.length,
-      revenue: rows.length * bonoPrice(maxClasses),
-    }
-  })
+  // Desglose por tipo de bono (tipos activos del catálogo + cualquiera usado ese mes)
+  const breakdown = catalog
+    .filter((b) => b.is_active || selectedRows.some((ub) => ub.bono_id === b.id))
+    .map((b) => {
+      const rows = selectedRows.filter((ub) => ub.bono_id === b.id)
+      return {
+        key: b.id,
+        name: b.name,
+        price: b.price != null ? Number(b.price) : null,
+        count: rows.length,
+        revenue: rows.reduce((sum, ub) => sum + Number(ub.price ?? 0), 0),
+      }
+    })
 
   // Uso del bono: % de clases consumidas en bonos con límite; media en ilimitados
   const limited = selectedRows.filter((ub) => ub.bonos.max_classes != null)
@@ -249,7 +283,7 @@ export default function AdminBilling() {
               </div>
               {isCurrentMonth && (
                 <p style={{ fontSize: '11px', color: 'var(--muted)', marginTop: '8px' }}>
-                  Mes en curso: puede subir si se asignan más bonos.
+                  Mes en curso: cambia si se asignan, cambian o quitan bonos.
                 </p>
               )}
             </div>
@@ -261,6 +295,11 @@ export default function AdminBilling() {
               />
               <Kpi label="Ingreso medio / socio" value={current.count > 0 ? formatEuros(avgPerMember) : '—'} />
             </div>
+            {excludedInactive.length > 0 && (
+              <p style={{ fontSize: '12px', color: 'var(--muted)', marginTop: '10px' }}>
+                {excludedInactive.length} bono{excludedInactive.length === 1 ? '' : 's'} de socios dados de baja no se cuenta{excludedInactive.length === 1 ? '' : 'n'}.
+              </p>
+            )}
             {unpriced.length > 0 && (
               <p style={{ fontSize: '12px', color: 'var(--warning)', marginTop: '10px' }}>
                 {unpriced.length} bono{unpriced.length === 1 ? '' : 's'} sin precio definido (no se suman al total).
@@ -286,7 +325,7 @@ export default function AdminBilling() {
                   <div key={b.key}>
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: '8px' }}>
                       <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--text)' }}>
-                        {b.name} <span style={{ fontSize: '12px', fontWeight: 400, color: 'var(--muted)' }}>· {formatEuros(b.price)}</span>
+                        {b.name} <span style={{ fontSize: '12px', fontWeight: 400, color: 'var(--muted)' }}>· {b.price != null ? formatEuros(b.price) : 'sin precio'}</span>
                       </span>
                       <span style={{ fontSize: '13px', color: 'var(--text)', whiteSpace: 'nowrap' }}>
                         {b.count} bono{b.count === 1 ? '' : 's'} · <strong>{formatEuros(b.revenue)}</strong>
@@ -327,9 +366,9 @@ export default function AdminBilling() {
                 <span style={{ fontFamily: 'var(--font-head)', fontSize: '26px', fontWeight: 800, color: withoutBono.length ? 'var(--danger)' : 'var(--success)' }}>
                   {withoutBono.length}
                 </span>
-                {withoutBono.length > 0 && (
+                {withoutBono.length > 0 && minPrice != null && (
                   <span style={{ fontSize: '12px', color: 'var(--muted)' }}>
-                    Ingreso potencial: mín. <strong style={{ color: 'var(--text)' }}>{formatEuros(withoutBono.length * MIN_PRICE)}</strong>
+                    Ingreso potencial: mín. <strong style={{ color: 'var(--text)' }}>{formatEuros(withoutBono.length * minPrice)}</strong>
                   </span>
                 )}
               </div>
