@@ -189,7 +189,8 @@ export default function AdminDashboard() {
         supabase
           .from('user_bonos')
           .select('user_id')
-          .eq('month', month),
+          .eq('month', month)
+          .not('bono_id', 'is', null),
         supabase
           .from('user_sports')
           .select('user_id, sports(slug)'),

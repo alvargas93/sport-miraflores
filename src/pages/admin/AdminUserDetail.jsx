@@ -5,7 +5,8 @@ import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { supabase } from '../../lib/supabase'
 import { useAuth } from '../../hooks/useAuth'
 import { currentMonthStart, formatDate } from '../../lib/utils'
-import { logUserActiveChange } from '../../lib/audit'
+import { logUserActiveChange, logBonoChange } from '../../lib/audit'
+import { formatEuros } from '../../lib/pricing'
 
 const SPORT_COLORS = { crossfit: '#0abfbf', hyrox: '#e8a020' }
 
@@ -161,7 +162,7 @@ export default function AdminUserDetail() {
       if (newBonoId) {
         const month = currentMonthStart()
         const { data: existing } = await supabase
-          .from('user_bonos').select('id').eq('user_id', id).eq('month', month).maybeSingle()
+          .from('user_bonos').select('id, bono_id').eq('user_id', id).eq('month', month).maybeSingle()
         if (existing) {
           const { error } = await supabase
             .from('user_bonos').update({ bono_id: newBonoId, assigned_by: profile.id }).eq('id', existing.id)
@@ -171,11 +172,16 @@ export default function AdminUserDetail() {
             .from('user_bonos').insert({ user_id: id, bono_id: newBonoId, month, classes_used: 0, assigned_by: profile.id })
           if (error) throw error
         }
+        if (existing?.bono_id !== newBonoId) {
+          await logBonoChange(profile.id, id, { month, bonoId: newBonoId, previousBonoId: existing?.bono_id ?? null })
+        }
       }
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['admin-user', id] })
       queryClient.invalidateQueries({ queryKey: ['admin-user-bonos', id] })
+      queryClient.invalidateQueries({ queryKey: ['admin-billing'] })
+      queryClient.invalidateQueries({ queryKey: ['admin-bonos'] })
       setSelectedBonoId('')
       setBonoError('')
       setBonoSuccess(true)
@@ -363,10 +369,22 @@ export default function AdminUserDetail() {
                   <option value="">Selecciona tipo de bono...</option>
                   {bonoCatalog.map((b) => (
                     <option key={b.id} value={b.id}>
-                      {b.name}{b.max_classes ? ` (${b.max_classes} clases)` : ' (ilimitado)'}
+                      {b.name}{b.max_classes ? ` (${b.max_classes} clases)` : ' (ilimitado)'}{b.price != null ? ` · ${formatEuros(b.price)}` : ''}
                     </option>
                   ))}
                 </select>
+                {(() => {
+                  // Asignar/cambiar el recurrente también cambia el bono del mes en curso:
+                  // avisar si baja a un bono con menos clases de las ya usadas este mes
+                  const selected = bonoCatalog.find((b) => b.id === selectedBonoId)
+                  const used = bonoHistory.find((ub) => ub.month === currentMonthStart())?.classes_used ?? 0
+                  if (!selected || selected.max_classes == null || used < selected.max_classes) return null
+                  return (
+                    <p style={{ fontSize: '12px', color: 'var(--warning)' }}>
+                      Este cambio también se aplica al mes en curso. Ya ha usado {used} clase{used === 1 ? '' : 's'}: con {selected.name} no podrá reservar más este mes.
+                    </p>
+                  )
+                })()}
                 <button
                   onClick={() => recurringMutation.mutate(selectedBonoId)}
                   disabled={!selectedBonoId || recurringMutation.isPending}
@@ -389,10 +407,13 @@ export default function AdminUserDetail() {
                     <div key={ub.id} style={{ borderTop: '1px solid var(--border)', padding: '10px 16px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                       <div>
                         <p style={{ fontSize: '13px', color: 'var(--text)', textTransform: 'capitalize' }}>{monthLabel}</p>
-                        <p style={{ fontSize: '11px', color: 'var(--muted)', marginTop: '1px' }}>{ub.bonos?.name}</p>
+                        <p style={{ fontSize: '11px', color: ub.bono_id ? 'var(--muted)' : 'var(--danger)', marginTop: '1px' }}>
+                          {ub.bono_id ? ub.bonos?.name : 'Bono quitado'}
+                          {ub.bono_id && ub.price != null ? ` · ${formatEuros(ub.price)}` : ''}
+                        </p>
                       </div>
                       <span style={{ fontSize: '13px', color: 'var(--muted)' }}>
-                        {max === null ? `${ub.classes_used} usadas` : `${ub.classes_used}/${max}`}
+                        {!ub.bono_id || max === null ? `${ub.classes_used} usadas` : `${ub.classes_used}/${max}`}
                       </span>
                     </div>
                   )

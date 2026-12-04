@@ -23,7 +23,11 @@ export function useBono(userId) {
       ])
 
       if (bonoRes.error) throw bonoRes.error
-      if (bonoRes.data) return bonoRes.data
+      if (bonoRes.data) {
+        // Fila con bono_id NULL = el admin le quitó el bono este mes → sin bono
+        // (no se muestra el recurrente como pendiente: no se le volverá a asignar este mes)
+        return bonoRes.data.bono_id ? bonoRes.data : null
+      }
 
       // Sin registro mensual pero tiene bono recurrente → mostrar como pendiente
       const recurringBonoId = userRes.data?.recurring_bono_id
