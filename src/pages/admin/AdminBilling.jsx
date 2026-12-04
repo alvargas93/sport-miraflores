@@ -5,6 +5,18 @@ import { supabase } from '../../lib/supabase'
 import { useAuth } from '../../hooks/useAuth'
 import { currentMonthStart, formatDate } from '../../lib/utils'
 import { formatEuros } from '../../lib/pricing'
+import { exportBillingExcel, exportBillingPdf } from '../../lib/billingExport'
+
+const SPORT_SHORT = { crossfit: 'CrossFit', hyrox: 'Hyrox' }
+
+// Deportes de un socio → 'CrossFit', 'Hyrox', 'CrossFit + Hyrox'...
+function sportLabel(sports) {
+  if (!sports || sports.length === 0) return 'Sin deporte'
+  return sports
+    .map((sp) => SPORT_SHORT[sp.slug] ?? sp.name)
+    .sort((a, b) => a.localeCompare(b, 'es'))
+    .join(' + ')
+}
 
 const HISTORY_MONTHS = 12
 
@@ -132,6 +144,8 @@ export default function AdminBilling() {
   const navigate = useNavigate()
   const thisMonth = currentMonthStart()
   const [selectedMonth, setSelectedMonth] = useState(thisMonth)
+  const [exporting, setExporting] = useState(null) // 'excel' | 'pdf' | null
+  const [exportError, setExportError] = useState('')
   const isGeneralAdmin = profile?.role === 'general_admin'
 
   const fromMonth = addMonths(selectedMonth, -(HISTORY_MONTHS - 1))
@@ -140,7 +154,7 @@ export default function AdminBilling() {
     queryKey: ['admin-billing', fromMonth, selectedMonth],
     queryFn: async () => {
       const [usersRes, bonosRes, catalogRes] = await Promise.all([
-        supabase.from('users').select('id, full_name, role, is_active, deactivated_at').order('full_name'),
+        supabase.from('users').select('id, full_name, email, role, is_active, deactivated_at').order('full_name'),
         supabase
           .from('user_bonos')
           .select('user_id, month, classes_used, bono_id, price, bonos(name, max_classes)')
@@ -234,6 +248,65 @@ export default function AdminBilling() {
 
   const isCurrentMonth = selectedMonth === thisMonth
 
+  // Descarga el listado del mes seleccionado: mismos socios y bonos que suman en la facturación
+  async function handleExport(format) {
+    setExporting(format)
+    setExportError('')
+    try {
+      const userIds = [...new Set(selectedRows.map((ub) => ub.user_id))]
+      const sportsByUser = new Map()
+      if (userIds.length > 0) {
+        const { data: us, error } = await supabase
+          .from('user_sports')
+          .select('user_id, sports(slug, name)')
+          .in('user_id', userIds)
+        if (error) throw error
+        for (const row of us ?? []) {
+          if (!row.sports) continue
+          if (!sportsByUser.has(row.user_id)) sportsByUser.set(row.user_id, [])
+          sportsByUser.get(row.user_id).push(row.sports)
+        }
+      }
+      const usersById = new Map(members.map((u) => [u.id, u]))
+      const rows = selectedRows
+        .map((ub) => {
+          const u = usersById.get(ub.user_id)
+          return {
+            name: u?.full_name ?? '',
+            email: u?.email ?? '',
+            bono: ub.bonos.name,
+            maxClasses: ub.bonos.max_classes,
+            used: ub.classes_used ?? 0,
+            sport: sportLabel(sportsByUser.get(ub.user_id)),
+            price: Number(ub.price ?? 0),
+          }
+        })
+        .sort((a, b) => a.name.localeCompare(b.name, 'es'))
+      const text = monthLabel(selectedMonth)
+      if (format === 'excel') await exportBillingExcel(rows, selectedMonth, text)
+      else await exportBillingPdf(rows, selectedMonth, text)
+    } catch (err) {
+      console.error(err)
+      setExportError('No se pudo generar el archivo. Inténtalo de nuevo.')
+    } finally {
+      setExporting(null)
+    }
+  }
+
+  const exportButton = (format, label) => (
+    <button
+      onClick={() => handleExport(format)}
+      disabled={!!exporting}
+      style={{
+        flex: 1, padding: '10px', borderRadius: '10px', fontSize: '13px', fontWeight: 700,
+        border: '1px solid var(--teal)', color: 'var(--teal)', background: 'transparent',
+        cursor: exporting ? 'default' : 'pointer', opacity: exporting && exporting !== format ? 0.5 : 1,
+      }}
+    >
+      {exporting === format ? 'Generando…' : `⬇ ${label}`}
+    </button>
+  )
+
   return (
     <div style={{ background: 'var(--bg)', minHeight: '100%' }}>
       {/* Selector de mes */}
@@ -270,6 +343,16 @@ export default function AdminBilling() {
         </p>
       ) : (
         <div style={{ padding: '20px 16px', display: 'flex', flexDirection: 'column', gap: '24px' }}>
+          {/* Descargas */}
+          <div>
+            {sectionTitle(`Descargar listado de ${monthLabel(selectedMonth, { month: 'long' })}`)}
+            <div style={{ display: 'flex', gap: '10px' }}>
+              {exportButton('excel', 'Excel')}
+              {exportButton('pdf', 'PDF')}
+            </div>
+            {exportError && <p style={{ fontSize: '12px', color: 'var(--danger)', marginTop: '8px' }}>{exportError}</p>}
+          </div>
+
           {/* Ingresos del mes */}
           <div>
             {sectionTitle('Ingresos del mes')}
